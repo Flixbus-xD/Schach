@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Schach">
+<meta name="theme-color" content="#161512">
+<title>Schach-Analyse</title>
+<style>
+:root{--bg:#161512;--card:#262421;--fg:#eee;--mut:#999}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 10px env(safe-area-inset-bottom)}
+main{max-width:520px;margin:auto;padding:10px 0}
+h1{font-size:20px;margin:6px 0 10px}
+textarea{width:100%;height:150px;background:var(--card);color:var(--fg);border:1px solid #444;border-radius:10px;padding:10px;font:14px monospace}
+.row{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap}
+select,button{font-size:17px;padding:11px 14px;border-radius:10px;border:0;background:#3a3733;color:#fff}
+button.p{background:#4c8c2b;font-weight:600;flex:1}
+button:disabled{opacity:.5}
+select{flex:1}
+#bar{height:8px;background:#333;border-radius:4px;overflow:hidden;margin:8px 0;display:none}
+#bar i{display:block;height:100%;width:0;background:#4c8c2b}
+#msg{color:var(--mut);font-size:14px;min-height:20px}
+#res{display:none}
+#t{background:var(--card);border-radius:10px;padding:10px 12px;margin:8px 0;min-height:84px;line-height:1.45}
+.nav{display:flex;gap:8px}.nav button{flex:1}
+#sum{font-size:14px;color:var(--mut);margin:6px 0}
+svg{width:100%;height:auto;display:block;border-radius:6px}
+</style></head><body><main>
+<div id="inp">
+<h1>♞ Schach-Analyse</h1>
+<textarea id="pgn" placeholder="Chess.com-/Lichess-Link oder PGN einfügen"></textarea>
+<div class="row">
+<select id="farbe"><option value="w">Ich war Weiß</option><option value="b">Ich war Schwarz</option><option value="x">Beide markieren</option></select>
+<select id="zeit"><option value="150">Sehr schnell</option><option value="300" selected>Schnell</option><option value="800">Normal</option><option value="2000">Gründlich</option></select>
+</div>
+<div class="row"><button class="p" id="go">Analysieren</button></div>
+<div id="bar"><i></i></div>
+<div id="msg">Während der Analyse die App offen lassen.</div>
+</div>
+<div id="res">
+<div id="board"></div>
+<div id="t"></div>
+<div class="nav"><button id="prev">←</button><button id="next">→</button><button id="bad">Nächster Fehler</button></div>
+<div id="sum"></div>
+<div class="row"><button id="neu" class="p">Neue Partie</button></div>
+</div>
+</main>
+<script type="module">
+import {Chess} from 'https://cdn.jsdelivr.net/npm/chess.js@1.4.0/+esm';
+const SF='https://cdn.jsdelivr.net/npm/stockfish@19.0.1/bin/stockfish-19-lite-single';
+const $=id=>document.getElementById(id);
+let worker=null,cb=null,werr='';
+
+let engP=null;
+const ASM='https://cdn.jsdelivr.net/npm/stockfish@19.0.1/bin/stockfish-19-asm.js';
+function startEngine(){
+  return engP??=(async()=>{
+    let err;
+    for(const asm of [false,true]){
+      try{
+        $('msg').textContent=asm?'Ersatz-Engine wird geladen …':'Engine wird geladen …';
+        const js=await (await fetch(asm?ASM:SF+'.js')).text();
+        const url=URL.createObjectURL(new Blob([js],{type:'text/javascript'}))+(asm?'':'#'+encodeURIComponent(SF+'.wasm'));
+        if(worker)worker.terminate();
+        werr='';
+        worker=new Worker(url);
+        worker.onerror=e=>{werr=(e.message||'Fehler')+' '+(e.filename||'').slice(0,40)};
+        worker.onmessage=e=>{if(cb)cb(String(e.data))};
+        await ask(['uci'],l=>l==='uciok',null,25000);
+        await ask(['setoption name Hash value 32','isready'],l=>l==='readyok',null,25000);
+        return;
+      }catch(e){err=new Error((asm?'Ersatz: ':'')+e.name+': '+e.message)}
+    }
+    throw err;
+  })().catch(e=>{engP=null;throw e});
+}
+function ask(cmds,done,onLine,ms){
+  return new Promise((r,j)=>{
+    const t=ms&&setTimeout(()=>{cb=null;j(new Error('Zeitüberschreitung bei '+cmds[0].split(' ')[0]+(werr?' | Worker: '+werr:'')+' | WebAssembly: '+(typeof WebAssembly)+' | '+location.protocol))},ms);
+    cb=l=>{if(onLine)onLine(l);if(done(l)){clearTimeout(t);cb=null;r(l)}};
+    cmds.forEach(c=>worker.postMessage(c));
+  });
+}
+async function evalFen(fen,ms){
+  let sc=null;
+  const last=await ask(['position fen '+fen,'go movetime '+ms],l=>l.startsWith('bestmove'),l=>{
+    const m=l.match(/score (cp|mate) (-?\d+)/);
+    if(m&&!/bound/.test(l))sc={t:m[1],v:+m[2]};
+  },ms+15000);
+  const white=fen.split(' ')[1]==='w'?1:-1;
+  let cp=0,mate=null;
+  if(sc){
+    if(sc.t==='cp')cp=sc.v*white;
+    else{mate=sc.v*white;cp=(mate>0?1:-1)*10000}
+  }
+  return {cp,mate,bm:last.split(' ')[1]};
+}
+function terminal(fen){
+  const c=new Chess(fen);
+  if(c.isCheckmate())return {cp:c.turn()==='w'?-10000:10000,mate:0,bm:null,matt:true};
+  if(c.isGameOver())return {cp:0,mate:null,bm:null};
+  return null;
+}
+const wp=cp=>50+50*(2/(1+Math.exp(-0.00368208*cp))-1);
+const fmt=e=>e.matt?'Matt':e.mate!==null?'M'+e.mate:(e.cp>=0?'+':'')+(e.cp/100).toFixed(1);
+
+function boardSvg(fen,arrows,flip){
+  const rows=fen.split(' ')[0].split('/').map(r=>{let o=[];for(const ch of r){if(/\d/.test(ch))for(let i=0;i<+ch;i++)o.push('');else o.push(ch)}return o});
+  const G={k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
+  const pos=(sq)=>{const f=sq.charCodeAt(0)-97,r=8-+sq[1];return [(flip?7-f:f)*100+50,(flip?7-r:r)*100+50]};
+  let s='<svg viewBox="0 0 800 800" xmlns="http://www.w3.org/2000/svg"><defs>'+
+   [['hr','#e03030'],['hg','#2ca02c']].map(([id,c])=>`<marker id="${id}" markerWidth="3" markerHeight="3" refX="0" refY="1.5" orient="auto"><path d="M0,0L3,1.5L0,3z" fill="${c}"/></marker>`).join('')+'</defs>';
+  for(let r=0;r<8;r++)for(let c=0;c<8;c++){
+    const x=(flip?7-c:c)*100,y=(flip?7-r:r)*100;
+    s+=`<rect x="${x}" y="${y}" width="100" height="100" fill="${(r+c)%2?'#b58863':'#f0d9b5'}"/>`;
+    const p=rows[r][c];
+    if(p){
+      const w=p===p.toUpperCase();
+      s+=`<text x="${x+50}" y="${y+78}" font-size="84" text-anchor="middle" fill="${w?'#fff':'#111'}" stroke="${w?'#000':'#ddd'}" stroke-width="${w?4:2}" paint-order="stroke">${G[p.toLowerCase()]}\uFE0E</text>`;
+    }
+  }
+  for(const [a,b,col,id] of arrows){
+    const [x1,y1]=pos(a),[x2,y2]=pos(b);
+    const d=Math.hypot(x2-x1,y2-y1)||1,ex=x2-(x2-x1)/d*48,ey=y2-(y2-y1)/d*48;
+    s+=`<line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${col}" stroke-width="16" stroke-linecap="butt" opacity=".85" marker-end="url(#${id})"/>`;
+  }
+  return s+'</svg>';
+}
+
+
+async function resolvePgn(txt){
+  const J=async u=>{const r=await fetch(u);if(!r.ok)throw 0;return r.json()};
+  let m=txt.match(/lichess\.org\/(?:game\/export\/)?([A-Za-z0-9]{8})/);
+  if(m){const r=await fetch('https://lichess.org/game/export/'+m[1]+'?clocks=false&evals=false');if(r.ok)return r.text()}
+  m=txt.match(/chess\.com\/(?:game\/)?(?:live|daily)\/(?:game\/)?(\d+)/);
+  if(!m)throw new Error('Kein Link erkannt. Bitte Chess.com-/Lichess-Link oder PGN einfügen.');
+  let net=false;
+  const id=m[1],n=txt.match(/(\S+)\s+(?:gegen|vs\.?|against|contre)\s+(\S+)/i);
+  if(!n)throw new Error('Spielernamen nicht gefunden. Bitte den Teilen-Text unverändert einfügen.');
+  for(const u of [n[1],n[2]].map(x=>x.replace(/[^\w-]/g,'').toLowerCase())){
+    try{
+      const arch=(await J('https://api.chess.com/pub/player/'+u+'/games/archives')).archives.reverse();
+      for(const a of arch.slice(0,12)){
+        const g=(await J(a)).games.find(g=>g.url&&g.url.endsWith('/'+id));
+        if(g&&g.pgn)return g.pgn;
+      }
+    }catch(e){if(e instanceof TypeError)net=true}
+  }
+  if(net)throw new Error('Keine Verbindung zu Chess.com. Öffne die App über deinen GitHub-Link (Safari / Home-Bildschirm), nicht in der Vorschau im Claude-Chat.');
+  throw new Error('Partie nicht gefunden (nur die letzten 12 Monate).');
+}
+startEngine().then(()=>$('msg').textContent='Engine bereit. Während der Analyse die App offen lassen.').catch(()=>{});
+let slides=[],bads=[],idx=0;
+function show(){
+  const d=slides[idx];
+  $('board').innerHTML=d.svg;$('t').innerHTML=d.text;
+}
+function go(s){idx=Math.max(0,Math.min(slides.length-1,idx+s));show()}
+$('prev').onclick=()=>go(-1);$('next').onclick=()=>go(1);
+$('bad').onclick=()=>{const k=bads.find(x=>x>idx);idx=k===undefined?(bads[0]??idx):k;show()};
+$('neu').onclick=()=>{$('res').style.display='none';$('inp').style.display='block'};
+onkeydown=e=>{if(e.key==='ArrowRight')go(1);if(e.key==='ArrowLeft')go(-1)};
+
+$('go').onclick=async()=>{
+  const msg=t=>$('msg').textContent=t;
+  let mv,txt=$('pgn').value.trim();
+  if(/https?:\/\/\S+/.test(txt)&&!/\b1\.\s?[A-Za-z]/.test(txt)){
+    msg('Partie wird geladen …');
+    try{txt=await resolvePgn(txt)}catch(e){msg(e.message);return}
+  }
+  try{
+    const g=new Chess();g.loadPgn(txt);
+    mv=g.history({verbose:true});
+    if(!mv.length)throw new Error('keine Züge');
+  }catch(e){msg('PGN konnte nicht gelesen werden. Bitte den ganzen Text kopieren.');return}
+  $('go').disabled=true;$('bar').style.display='block';
+  let wl=null;try{navigator.wakeLock.request('screen').then(l=>wl=l).catch(()=>{})}catch(e){}
+  try{
+    msg('Engine wird geladen …');
+    await startEngine();
+    await ask(['ucinewgame','isready'],l=>l==='readyok');
+    const ms=+$('zeit').value,fens=[mv[0].before,...mv.map(m=>m.after)],pos=[];
+    for(let k=0;k<fens.length;k++){
+      msg(`Analysiere Stellung ${k+1} / ${fens.length} …`);
+      $('bar').firstElementChild.style.width=(k/fens.length*100)+'%';
+      pos.push(terminal(fens[k])||await evalFen(fens[k],ms));
+    }
+    const F=$('farbe').value,flip=F==='b';
+    slides=[];bads=[];
+    const cnt={};
+    mv.forEach((m,k)=>{
+      const e=pos[k],e2=pos[k+1],side=m.color;
+      const loss=side==='w'?wp(e.cp)-wp(e2.cp):wp(e2.cp)-wp(e.cp);
+      const played=m.from+m.to+(m.promotion||'');
+      const isBest=e.bm===played;
+      const lab=isBest?'✅ Bester Zug':loss<3?'👍 Gut':loss<8?'?! Ungenauigkeit':loss<15?'? Fehler':'?? Patzer';
+      const mine=F==='x'||F===side;
+      if(mine){const key=lab.replace(/^\S+ /,'');cnt[key]=(cnt[key]||0)+1}
+      const arrows=[[m.from,m.to,'#e03030','hr']];
+      let txt=`<b>${side==='w'?m.before.split(' ')[5]+'.':m.before.split(' ')[5]+'...'} ${m.san}</b> – ${lab}<br>Bewertung: ${fmt(e)} → ${fmt(e2)}`;
+      if(!isBest&&e.bm){
+        const c=new Chess(m.before),b=c.move({from:e.bm.slice(0,2),to:e.bm.slice(2,4),promotion:e.bm[4]});
+        arrows.push([e.bm.slice(0,2),e.bm.slice(2,4),'#2ca02c','hg']);
+        txt+=`<br>Besser: <b>${b.san}</b> (grün), gespielt: rot`;
+      }
+      if(mine&&!isBest&&loss>=8)bads.push(k);
+      slides.push({svg:boardSvg(m.before,arrows,flip),text:txt});
+    });
+    const last=pos[pos.length-1];
+    slides.push({svg:boardSvg(fens[fens.length-1],[],flip),text:'<b>Endstellung</b> – '+fmt(last)});
+    $('sum').textContent=Object.entries(cnt).map(([k,v])=>k+' '+v).join(' · ');
+    idx=0;show();
+    $('inp').style.display='none';$('res').style.display='block';
+  }catch(e){msg('Fehler: '+e.message)}
+  $('bar').style.display='none';$('go').disabled=false;
+  if(wl)try{wl.release()}catch(e){}
+};
+</script></body></html>
